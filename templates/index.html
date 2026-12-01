@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask your PDF</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --desk: #E6EBF1;      /* pale cool paper-grey */
+    --paper: #FFFFFF;
+    --ink: #1B2A41;       /* deep blue-black ink */
+    --ink-soft: #55657D;
+    --rule: #C9D2DE;
+    --mark: #F6DB4A;      /* highlighter */
+    --mark-soft: #FBEFA6;
+    --error: #B3261E;
+    --sans: "Instrument Sans", system-ui, sans-serif;
+    --serif: "Newsreader", Georgia, serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --desk: #121A26;
+      --paper: #1B2636;
+      --ink: #E4EAF2;
+      --ink-soft: #97A6BB;
+      --rule: #2E3C51;
+      --mark: #E9C93A;
+      --mark-soft: rgba(233, 201, 58, .22);
+      --error: #F2B8B5;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--desk);
+    color: var(--ink);
+    font: 400 1rem/1.5 var(--sans);
+    display: grid;
+    grid-template-columns: minmax(260px, 340px) 1fr;
+    gap: 0;
+  }
+  button, input, textarea { font: inherit; color: inherit; }
+  :focus-visible { outline: 3px solid var(--mark); outline-offset: 2px; }
+
+  /* ---- Document side ---- */
+  .doc {
+    padding: 32px 28px;
+    border-right: 1px solid var(--rule);
+    display: flex; flex-direction: column; gap: 24px;
+  }
+  .doc h1 {
+    font: 500 2.25rem/1.05 var(--serif);
+    letter-spacing: -0.01em;
+    margin: 0;
+  }
+  .doc p.lede { margin: 0; color: var(--ink-soft); max-width: 32ch; }
+
+  .drop {
+    position: relative;
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 28px 20px;
+    background: var(--paper);
+    border: 2px dashed var(--rule);
+    border-radius: 4px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .drop strong { font-weight: 600; }
+  .drop span { color: var(--ink-soft); font-size: .9rem; }
+  .drop input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .drop:hover, .drop.over { border-color: var(--mark); background: var(--mark-soft); }
+  .drop:focus-within { outline: 3px solid var(--mark); outline-offset: 2px; }
+
+  /* The loaded document, shown as a sheet of paper */
+  .sheet {
+    display: none;
+    background: var(--paper);
+    padding: 18px 18px 18px 22px;
+    border-radius: 2px;
+    box-shadow: 4px 4px 0 var(--rule);
+    border-left: 6px solid var(--mark);
+  }
+  .sheet.show { display: block; }
+  .sheet .name { font-weight: 600; word-break: break-word; }
+  .sheet .state { color: var(--ink-soft); font-size: .9rem; margin-top: 4px; }
+  .sheet.reading .state::after {
+    content: ""; display: inline-block; width: 1.2em; text-align: left;
+    animation: dots 1.2s steps(4) infinite;
+  }
+  @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
+
+  .doc footer { margin-top: auto; color: var(--ink-soft); font-size: .85rem; }
+
+  /* ---- Conversation side ---- */
+  .talk { display: flex; flex-direction: column; min-height: 0; height: 100vh; }
+  .log {
+    flex: 1; overflow-y: auto;
+    padding: 40px clamp(16px, 5vw, 64px) 24px;
+    display: flex; flex-direction: column; gap: 28px;
+  }
+  .empty {
+    margin: auto 0; max-width: 46ch; color: var(--ink-soft);
+    font: 400 1.25rem/1.5 var(--serif);
+  }
+  .q {
+    align-self: flex-end; max-width: 60ch;
+    background: var(--ink); color: var(--desk);
+    padding: 10px 16px; border-radius: 16px 16px 4px 16px;
+  }
+  .a {
+    max-width: 68ch;
+    font: 400 1.125rem/1.65 var(--serif);
+    padding-left: 16px;
+    border-left: 3px solid var(--mark);
+    white-space: pre-wrap;
+  }
+  .a.note { border-left-color: var(--rule); color: var(--ink-soft); font-family: var(--sans); font-size: 1rem; }
+  .a.err { border-left-color: var(--error); color: var(--error); font-family: var(--sans); font-size: 1rem; }
+  .a.thinking { color: var(--ink-soft); }
+
+  form.ask {
+    display: flex; gap: 10px; align-items: flex-end;
+    padding: 16px clamp(16px, 5vw, 64px) 24px;
+    border-top: 1px solid var(--rule);
+    background: var(--desk);
+  }
+  form.ask textarea {
+    flex: 1; resize: none; max-height: 160px;
+    padding: 12px 14px; border-radius: 6px;
+    border: 1px solid var(--rule); background: var(--paper);
+    line-height: 1.4;
+  }
+  form.ask textarea:focus-visible { outline-offset: 0; }
+  form.ask button {
+    padding: 12px 20px; border: 0; border-radius: 6px;
+    background: var(--mark); color: #1B2A41; font-weight: 600; cursor: pointer;
+  }
+  form.ask button:disabled { opacity: .5; cursor: not-allowed; }
+
+  @media (max-width: 760px) {
+    body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+    .doc { border-right: 0; border-bottom: 1px solid var(--rule); padding: 20px 16px; gap: 14px; }
+    .doc h1 { font-size: 1.75rem; }
+    .doc footer { display: none; }
+    .drop { padding: 16px; }
+    .talk { height: auto; min-height: 60vh; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<aside class="doc">
+  <h1>Ask your PDF</h1>
+  <p class="lede">Add a document, then ask questions. Answers come only from what it says.</p>
+
+  <label class="drop" id="drop">
+    <strong>Choose a PDF</strong>
+    <span>or drop it here · up to 50 MB</span>
+    <input type="file" id="file" accept="application/pdf,.pdf" aria-label="Choose a PDF to read">
+  </label>
+
+  <div class="sheet" id="sheet" aria-live="polite">
+    <div class="name" id="docName"></div>
+    <div class="state" id="docState"></div>
+  </div>
+
+  <footer>Runs on your machine with Ollama. Your document never leaves it.</footer>
+</aside>
+
+<main class="talk">
+  <div class="log" id="log" aria-live="polite">
+    <p class="empty" id="empty">Nothing to read yet. Add a PDF and I'll answer questions about it.</p>
+  </div>
+
+  <form class="ask" id="ask">
+    <textarea id="msg" rows="1" placeholder="Add a PDF first" aria-label="Your question" disabled></textarea>
+    <button type="submit" id="send" disabled>Ask</button>
+  </form>
+</main>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const log = $("log"), msg = $("msg"), send = $("send"), sheet = $("sheet");
+  let busy = false, ready = false;
+
+  function add(cls, text) {
+    $("empty")?.remove();
+    const el = document.createElement("div");
+    el.className = cls;
+    el.textContent = text;
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+    return el;
+  }
+
+  function setInput() {
+    msg.disabled = !ready || busy;
+    send.disabled = !ready || busy || !msg.value.trim();
+    msg.placeholder = ready ? "Ask about the document" : "Add a PDF first";
+  }
+
+  async function upload(file) {
+    if (!file) return;
+    if (!/\.pdf$/i.test(file.name)) { add("a err", "Only PDF files can be read. Choose a .pdf file."); return; }
+    busy = true; setInput();
+    sheet.className = "sheet show reading";
+    $("docName").textContent = file.name;
+    $("docState").textContent = "Reading and indexing";
+
+    const body = new FormData();
+    body.append("file", file);
+    try {
+      const res = await fetch("/process-document", { method: "POST", body });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.botResponse);
+      ready = true;
+      sheet.className = "sheet show";
+      $("docState").textContent = "Ready for questions";
+      add("a note", `Read “${file.name}”. Ask me anything about it.`);
+    } catch (e) {
+      sheet.className = "sheet show";
+      $("docState").textContent = "Couldn't read this file";
+      add("a err", e.message || "Upload failed. Check that the server is running, then try again.");
+    } finally {
+      busy = false; setInput(); if (ready) msg.focus();
+    }
+  }
+
+  async function ask(text) {
+    busy = true; setInput();
+    add("q", text);
+    const pending = add("a thinking", "Looking through the document…");
+    try {
+      const res = await fetch("/process-message", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userMessage: text }),
+      });
+      const data = await res.json();
+      pending.className = res.ok ? "a" : "a err";
+      pending.textContent = data.botResponse;
+    } catch {
+      pending.className = "a err";
+      pending.textContent = "No answer from the server. Check that it's running, then ask again.";
+    } finally {
+      busy = false; setInput(); msg.focus();
+      log.scrollTop = log.scrollHeight;
+    }
+  }
+
+  $("file").addEventListener("change", (e) => { upload(e.target.files[0]); e.target.value = ""; });
+
+  const drop = $("drop");
+  ["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((t) => drop.addEventListener(t, () => drop.classList.remove("over")));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); upload(e.dataTransfer.files[0]); });
+
+  msg.addEventListener("input", () => {
+    msg.style.height = "auto";
+    msg.style.height = Math.min(msg.scrollHeight, 160) + "px";
+    setInput();
+  });
+  msg.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("ask").requestSubmit(); }
+  });
+  $("ask").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const text = msg.value.trim();
+    if (!text || busy || !ready) return;
+    msg.value = ""; msg.style.height = "auto";
+    ask(text);
+  });
+</script>
+</body>
+</html>

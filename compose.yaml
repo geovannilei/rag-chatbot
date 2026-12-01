@@ -1,0 +1,73 @@
+x-app: &app
+  build:
+    context: .
+  image: rag-chatbot:latest
+  env_file:
+    - path: .env
+      required: false   # optional: copy .env.example to .env to override defaults
+  environment:
+    OLLAMA_BASE_URL: http://ollama:11434
+    OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
+    OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+    ANONYMIZED_TELEMETRY: "False"   # stop chromadb's telemetry (and its log errors)
+  volumes:
+    - chroma-data:/data/chroma # persisted vector store
+    - uploads:/data/uploads    # uploaded PDFs
+  depends_on:
+    ollama-pull:
+      condition: service_completed_successfully
+
+services:
+  server:
+    <<: *app
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  # RAG worker. Off by default until worker.py has a run loop:
+  #   docker compose --profile worker up
+  worker:
+    <<: *app
+    command: ["python", "worker.py"]
+    profiles: ["worker"]
+
+  # Local LLM server. Port 11434 is published so you can also use it from the host.
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # NVIDIA GPU (optional): uncomment to speed up generation.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # One-shot: downloads the chat + embedding models into the ollama volume
+  # (instant after the first run).
+  ollama-pull:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint:
+      - sh
+      - -c
+      - ollama pull ${OLLAMA_MODEL:-llama3.2} && ollama pull ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+volumes:
+  chroma-data:
+  uploads:
+  ollama-models:
