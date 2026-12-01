@@ -4,7 +4,12 @@ A self-hosted chatbot that answers questions about a PDF you upload. It uses ret
 
 Everything runs on your machine through Docker and [Ollama](https://ollama.com). No API keys, and your documents never leave your computer.
 
-![Ask your PDF: a document loaded on the left and a question answered from it on the right](docs/screenshot.png)
+![Ask your PDF: a document loaded on the left, and two answers on the right, the second showing the pages and quotes it came from](docs/screenshot.jpg)
+
+- **Answers show their sources.** Each answer lists the pages it came from, with the matching passage, so you can check it.
+- **Follow-up questions work.** "When does it launch?" after "Who leads Project Falcon?" is understood as being about Falcon.
+- **Answers stream in** word by word instead of after a long wait.
+- **No guessing.** If the document doesn't contain the answer, it says so instead of using outside knowledge.
 
 ## How it works
 
@@ -17,13 +22,18 @@ flowchart LR
         D --> E[(Chroma<br/>vector store)]
     end
     subgraph Ask["Ask a question"]
-        Q[Question] --> F[Embed question]
-        F --> G[Retrieve 6 chunks<br/>MMR search]
+        Q[Question] --> F[Search the question<br/>+ the topic, if a follow-up]
+        F --> G[Top 6 chunks<br/>by similarity]
         E --> G
-        G --> H[llama3.2 answers<br/>from those chunks]
-        H --> R[Answer]
+        G --> H[llama3.2 answers from those chunks<br/>+ the last 2 exchanges]
+        G --> S[Sources: pages that<br/>clearly matched]
+        H --> R[Streamed answer]
     end
 ```
+
+**Follow-ups.** Small local models are unreliable at rewriting follow-up questions (they tend to answer them instead), so the app doesn't ask the model to. A question that refers back ("it", "its", "they", "that", "else"...) is searched twice, on its own and together with the conversation's topic question (the last one that stood on its own), and the results are merged. The model then sees the last two exchanges, which is enough to resolve "it" without confusing a 3B model.
+
+**Sources.** Only chunks scoring within 0.15 of the best match and above 0.35 relevance are shown, so the list stays short, and a question the document can't answer shows no sources.
 
 | Part | Tech |
 |---|---|
@@ -75,7 +85,15 @@ Generation runs on CPU by default, which takes a few seconds per answer. With an
 |---|---|---|---|
 | `GET` | `/` | | Chat page |
 | `POST` | `/process-document` | multipart form, field `file` (PDF, max 50 MB) | `{"botResponse": "...", "filename": "..."}` |
-| `POST` | `/process-message` | JSON `{"userMessage": "..."}` | `{"botResponse": "..."}` |
+| `POST` | `/process-message` | JSON `{"userMessage": "..."}` | `{"botResponse": "...", "sources": [{"page": 2, "snippet": "..."}]}` |
+| `POST` | `/process-message-stream` | JSON `{"userMessage": "..."}` | Newline-delimited JSON events, below |
+
+The stream sends one JSON object per line: first `{"type": "sources", "sources": [...]}`, then one `{"type": "token", "text": "..."}` per piece of the answer, then `{"type": "done", "answer": "..."}`. If the model fails mid-answer it sends `{"type": "error", "text": "..."}`.
+
+```bash
+curl -N -X POST localhost:8000/process-message-stream \
+  -H "Content-Type: application/json" -d '{"userMessage": "Who leads the project?"}'
+```
 
 ## Project layout
 
@@ -90,6 +108,7 @@ compose.yaml        App + Ollama + one-shot model download
 ## Limitations
 
 - One document at a time. Uploading a new PDF replaces the previous one, and it's shared by everyone using the server.
-- Each question is answered on its own; follow-up questions don't see earlier turns.
+- Follow-ups are recognised by words like "it" or "that". One that refers back without them ("and the budget?") is searched on its own, though the model still sees the last two exchanges.
+- The conversation is shared too, and resets when a new PDF is uploaded.
 - Scanned PDFs (images without a text layer) can't be read.
 - The vector store lives in memory, so restarting the server clears the loaded document.

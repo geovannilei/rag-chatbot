@@ -1,6 +1,7 @@
+import json
 import logging
 import os
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, Response, render_template, request, jsonify, stream_with_context
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
 import worker  # Import the worker module
@@ -22,22 +23,51 @@ def index():
     return render_template('index.html')  # Render the index.html template
 
 
-# Define the route for processing messages
+MODEL_DOWN = "The model didn't answer. Check that the Ollama service is running, then try again."
+
+
+def _user_message():
+    data = request.get_json(silent=True) or {}
+    return (data.get('userMessage') or '').strip()
+
+
+# Answer a question in one response: {"botResponse": str, "sources": [{"page", "snippet"}]}
 @app.route('/process-message', methods=['POST'])
 def process_message_route():
-    data = request.get_json(silent=True) or {}
-    user_message = (data.get('userMessage') or '').strip()  # Extract the user's message from the request
+    user_message = _user_message()
+    if not user_message:
+        return jsonify({"botResponse": "Type a question before sending.", "sources": []}), 400
+
+    try:
+        result = worker.process_prompt(user_message)
+    except Exception:
+        app.logger.exception("process_prompt failed")
+        return jsonify({"botResponse": MODEL_DOWN, "sources": []}), 502
+
+    return jsonify({"botResponse": result["answer"], "sources": result["sources"]}), 200
+
+
+# Answer a question as it's generated: newline-delimited JSON events
+# {"type": "sources"|"token"|"done"|"error", ...} (see worker.stream_answer)
+@app.route('/process-message-stream', methods=['POST'])
+def process_message_stream_route():
+    user_message = _user_message()
     if not user_message:
         return jsonify({"botResponse": "Type a question before sending."}), 400
 
-    try:
-        bot_response = worker.process_prompt(user_message)  # Process the user's message using the worker module
-    except Exception:
-        app.logger.exception("process_prompt failed")
-        return jsonify({"botResponse": "The model didn't answer. Check that the Ollama service is running, then try again."}), 502
+    def events():
+        try:
+            for event in worker.stream_answer(user_message):
+                yield json.dumps(event) + "\n"
+        except Exception:
+            app.logger.exception("stream_answer failed")
+            yield json.dumps({"type": "error", "text": MODEL_DOWN}) + "\n"
 
-    # Return the bot's response as JSON
-    return jsonify({"botResponse": bot_response}), 200
+    return Response(
+        stream_with_context(events()),
+        mimetype="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # Define the route for processing documents
