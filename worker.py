@@ -1,8 +1,14 @@
-"""RAG pipeline: index a PDF into Chroma and answer questions about it with Ollama."""
+"""RAG pipeline: index PDFs into Chroma and answer questions about them with Ollama.
+
+Each uploaded PDF is its own document with its own vector collection and conversation,
+so users can switch between documents without losing either.
+"""
 import logging
 import os
 import re
+import threading
 import uuid
+from dataclasses import dataclass, field
 
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
@@ -30,6 +36,8 @@ HISTORY_TURNS = 2        # past question/answer pairs the model sees (more confu
 SNIPPET_CHARS = 220      # length of the quote shown for each source
 
 NO_ANSWER = "The document doesn't say."
+UPLOAD_FIRST = "Upload a PDF first, then ask me about it."
+DOC_GONE = "That document isn't loaded anymore (the server may have restarted). Upload it again."
 
 # Words that make a question lean on an earlier one ("when does *it* launch?").
 # Small local models are unreliable at rewriting follow-ups (they answer or copy the
@@ -53,10 +61,27 @@ ANSWER_PROMPT = ChatPromptTemplate.from_messages([
     ("human", "{question}"),
 ])
 
-chat_history = []        # list of (question, answer)
+
+@dataclass
+class LoadedDocument:
+    id: str
+    name: str
+    pages: int
+    vector_store: Chroma
+    # Each turn: {"question": str, "answer": str, "sources": [{"page", "snippet"}]}
+    transcript: list = field(default_factory=list)
+
+    def summary(self, with_transcript=False):
+        info = {"id": self.id, "name": self.name, "pages": self.pages}
+        if with_transcript:
+            info["transcript"] = self.transcript
+        return info
+
+
+documents = {}           # id -> LoadedDocument, in upload order
+_documents_lock = threading.Lock()
 llm_hub = None
 embeddings = None
-vector_store = None
 
 
 def init_llm():
@@ -73,73 +98,85 @@ def init_llm():
     logger.info("Using LLM %s and embeddings %s at %s", OLLAMA_MODEL, OLLAMA_EMBED_MODEL, OLLAMA_BASE_URL)
 
 
-def load_pdf(path):
-    """Read a PDF into one Document per page that has text."""
-    name = os.path.basename(path)
+def load_pdf(path, name):
+    """Read a PDF into one Document per page that has text. Returns (pages, total_pages)."""
     reader = PdfReader(path)
     pages = []
     for number, page in enumerate(reader.pages, start=1):
         text = (page.extract_text() or "").strip()
         if text:
             pages.append(Document(page_content=text, metadata={"source": name, "page": number}))
-    return pages
+    return pages, len(reader.pages)
 
 
-def process_document(document_path):
-    """Load a PDF, split it into chunks, embed them, and make it the active document."""
-    global vector_store, chat_history
-
-    pages = load_pdf(document_path)
+def process_document(document_path, name=None):
+    """Index a PDF as a new document and return its summary {"id", "name", "pages"}."""
+    name = name or os.path.basename(document_path)
+    pages, total_pages = load_pdf(document_path, name)
     text_splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
     chunks = text_splitter.split_documents(pages)
     if not chunks:
         raise ValueError("No extractable text in this PDF")
-    logger.info("Loaded %s: %d page(s) with text, %d chunk(s)", document_path, len(pages), len(chunks))
 
-    # Replace the previous document instead of mixing its chunks into the new one.
-    if vector_store is not None:
-        vector_store.delete_collection()
-    vector_store = Chroma.from_documents(
-        chunks, embedding=embeddings, collection_name=f"doc-{uuid.uuid4().hex}"
-    )
-    chat_history = []
+    doc_id = uuid.uuid4().hex
+    vector_store = Chroma.from_documents(chunks, embedding=embeddings, collection_name=f"doc-{doc_id}")
+    loaded = LoadedDocument(id=doc_id, name=name, pages=total_pages, vector_store=vector_store)
+    with _documents_lock:
+        documents[doc_id] = loaded
+    logger.info("Loaded %s as %s: %d page(s), %d chunk(s)", name, doc_id, total_pages, len(chunks))
+    return loaded.summary()
 
 
-def _history_messages():
-    messages = []
-    for question, answer in chat_history[-HISTORY_TURNS:]:
-        messages += [("human", question), ("ai", answer)]
-    return messages
+def list_documents():
+    """All loaded documents, oldest first, with their conversations."""
+    with _documents_lock:
+        return [doc.summary(with_transcript=True) for doc in documents.values()]
+
+
+def get_document(doc_id=None):
+    """The requested document, or the most recent upload when no id is given."""
+    with _documents_lock:
+        if doc_id:
+            return documents.get(doc_id)
+        return next(reversed(documents.values()), None)
 
 
 def is_follow_up(question):
     return bool(FOLLOW_UP_WORDS.search(question))
 
 
-def search_queries(question):
+def search_queries(doc, question):
     """The searches to run. A follow-up is also searched with the conversation's topic:
     the most recent question that stood on its own."""
     queries = [question]
-    if chat_history and is_follow_up(question):
-        topic = next((q for q, _ in reversed(chat_history) if not is_follow_up(q)), chat_history[-1][0])
+    asked = [turn["question"] for turn in doc.transcript]
+    if asked and is_follow_up(question):
+        topic = next((q for q in reversed(asked) if not is_follow_up(q)), asked[-1])
         queries.append(f"{topic} {question}")
         logger.info("Follow-up detected; also searching with %r", queries[-1])
     return queries
 
 
-def retrieve(question):
-    """Chunks for a question as (doc, score) pairs, best first, merged across searches."""
+def retrieve(doc, question):
+    """Chunks for a question as (chunk, score) pairs, best first, merged across searches."""
     best = {}
-    for query in search_queries(question):
-        for doc, score in vector_store.similarity_search_with_relevance_scores(query, k=PER_QUERY_K):
-            key = doc.id or (doc.metadata.get("page"), doc.page_content[:80])
+    for query in search_queries(doc, question):
+        for chunk, score in doc.vector_store.similarity_search_with_relevance_scores(query, k=PER_QUERY_K):
+            key = chunk.id or (chunk.metadata.get("page"), chunk.page_content[:80])
             if key not in best or score > best[key][1]:
-                best[key] = (doc, score)
+                best[key] = (chunk, score)
     return sorted(best.values(), key=lambda pair: pair[1], reverse=True)[:CONTEXT_K]
 
 
-def _format_context(docs):
-    return "\n\n".join(f"[page {doc.metadata.get('page', '?')}]\n{doc.page_content}" for doc in docs)
+def _history_messages(doc):
+    messages = []
+    for turn in doc.transcript[-HISTORY_TURNS:]:
+        messages += [("human", turn["question"]), ("ai", turn["answer"])]
+    return messages
+
+
+def _format_context(chunks):
+    return "\n\n".join(f"[page {c.metadata.get('page', '?')}]\n{c.page_content}" for c in chunks)
 
 
 def _sources(scored):
@@ -148,51 +185,53 @@ def _sources(scored):
         return []
     cutoff = max(SOURCE_MIN_SCORE, scored[0][1] - SOURCE_MARGIN)
     seen, sources = set(), []
-    for doc, score in scored:
+    for chunk, score in scored:
         if score < cutoff:
             continue
-        page = doc.metadata.get("page")
+        page = chunk.metadata.get("page")
         if page in seen:
             continue
         seen.add(page)
-        text = " ".join(doc.page_content.split())
+        text = " ".join(chunk.page_content.split())
         snippet = text if len(text) <= SNIPPET_CHARS else text[:SNIPPET_CHARS].rsplit(" ", 1)[0] + "…"
         sources.append({"page": page, "snippet": snippet})
     return sources
 
 
-def stream_answer(question):
-    """Yield events for one question: sources first, then answer tokens, then done.
+def stream_answer(question, doc_id=None):
+    """Yield events for one question about one document: sources, answer tokens, done.
 
     Events: {"type": "sources", "sources": [...]}, {"type": "token", "text": "..."},
             {"type": "done", "answer": "..."}
     """
-    if vector_store is None:
-        message = "Upload a PDF first, then ask me about it."
+    doc = get_document(doc_id)
+    if doc is None:
+        message = DOC_GONE if doc_id else UPLOAD_FIRST
         yield {"type": "token", "text": message}
         yield {"type": "done", "answer": message}
         return
 
-    history = _history_messages()
-    scored = retrieve(question)
-    docs = [doc for doc, _ in scored]
-    yield {"type": "sources", "sources": _sources(scored)}
+    history = _history_messages(doc)
+    scored = retrieve(doc, question)
+    sources = _sources(scored)
+    yield {"type": "sources", "sources": sources}
 
     parts = []
     chain = ANSWER_PROMPT | llm_hub | StrOutputParser()
-    for token in chain.stream({"context": _format_context(docs), "history": history, "question": question}):
+    context = _format_context([chunk for chunk, _ in scored])
+    for token in chain.stream({"context": context, "history": history, "question": question}):
         parts.append(token)
         yield {"type": "token", "text": token}
 
     answer = "".join(parts).strip()
-    chat_history.append((question, answer))
+    doc.transcript.append({"question": question, "answer": answer, "sources": sources})
     yield {"type": "done", "answer": answer}
 
 
-def process_prompt(question):
+def process_prompt(question, doc_id=None):
     """Answer a question in one go. Returns {"answer": str, "sources": list}."""
     result = {"answer": "", "sources": []}
-    for event in stream_answer(question):
+    for event in stream_answer(question, doc_id):
         if event["type"] == "sources":
             result["sources"] = event["sources"]
         elif event["type"] == "done":
