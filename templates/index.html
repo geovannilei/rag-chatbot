@@ -75,18 +75,40 @@
   .drop:hover, .drop.over { border-color: var(--mark); background: var(--mark-soft); }
   .drop:focus-within { outline: 3px solid var(--mark); outline-offset: 2px; }
 
-  /* The loaded document, shown as a sheet of paper */
-  .sheet {
-    display: none;
-    background: var(--paper);
-    padding: 18px 18px 18px 22px;
-    border-radius: 2px;
-    box-shadow: 4px 4px 0 var(--rule);
-    border-left: 6px solid var(--mark);
+  /* Loaded documents, newest first. Each is a sheet of paper; the open one is
+     marked with the highlighter edge, the others sit flat until clicked. */
+  .docs {
+    list-style: none; margin: 0; padding: 0 6px 6px 0;
+    display: grid; gap: 12px;
+    max-height: 46vh; overflow-y: auto;
   }
-  .sheet.show { display: block; }
-  .sheet .name { font-weight: 600; word-break: break-word; }
-  .sheet .state { color: var(--ink-soft); font-size: .9rem; margin-top: 4px; }
+  .docs:empty { display: none; }
+  .sheet {
+    display: block; width: 100%; text-align: left;
+    background: var(--paper);
+    padding: 14px 16px 14px 18px;
+    border: 0; border-left: 6px solid transparent; border-radius: 2px;
+    box-shadow: 0 0 0 1px var(--rule);
+    cursor: pointer;
+    transition: box-shadow .15s, border-color .15s, transform .15s;
+  }
+  /* Closed documents are filed away: an outline on the desk, softer text */
+  .sheet:not([aria-current="true"]):not(.reading) {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--rule);
+  }
+  .sheet:not([aria-current="true"]):not(.reading) .name { font-weight: 500; color: var(--ink-soft); }
+  .sheet:not([aria-current="true"]):hover { background: var(--paper); border-left-color: var(--mark-soft); }
+  .sheet:not([aria-current="true"]):hover .name { color: var(--ink); }
+  .sheet[aria-current="true"] {
+    border-left-color: var(--mark);
+    box-shadow: 4px 4px 0 var(--rule);
+    transform: translate(-2px, -2px);
+    cursor: default;
+  }
+  .sheet .name { display: block; font-weight: 600; word-break: break-word; }
+  .sheet .state { display: block; color: var(--ink-soft); font-size: .9rem; margin-top: 2px; }
+  .sheet.reading { cursor: progress; border-left-color: var(--mark); }
   .sheet.reading .state::after {
     content: ""; display: inline-block; width: 1.2em; text-align: left;
     animation: dots 1.2s steps(4) infinite;
@@ -102,6 +124,7 @@
     padding: 40px clamp(16px, 5vw, 64px) 24px;
     display: flex; flex-direction: column; gap: 28px;
   }
+  .log[hidden] { display: none; }
   .empty {
     margin: auto 0; max-width: 46ch; color: var(--ink-soft);
     font: 400 1.25rem/1.5 var(--serif);
@@ -164,6 +187,10 @@
     .doc h1 { font-size: 1.75rem; }
     .doc footer { display: none; }
     .drop { padding: 16px; }
+    .docs {
+      grid-auto-flow: column; grid-auto-columns: minmax(180px, 70%);
+      max-height: none; overflow-x: auto; overflow-y: hidden; padding: 4px 0 8px 4px;
+    }
     .talk { height: auto; min-height: 60vh; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -175,7 +202,7 @@
 
 <aside class="doc">
   <h1>Ask your PDF</h1>
-  <p class="lede">Add a document, then ask questions. Answers come only from what it says.</p>
+  <p class="lede">Add documents, then ask questions. Answers come only from the open one.</p>
 
   <label class="drop" id="drop">
     <strong>Choose a PDF</strong>
@@ -183,17 +210,15 @@
     <input type="file" id="file" accept="application/pdf,.pdf" aria-label="Choose a PDF to read">
   </label>
 
-  <div class="sheet" id="sheet" aria-live="polite">
-    <div class="name" id="docName"></div>
-    <div class="state" id="docState"></div>
-  </div>
+  <ul class="docs" id="docs" aria-label="Your documents"></ul>
 
-  <footer>Runs on your machine with Ollama. Your document never leaves it.</footer>
+  <footer>Runs on your machine with Ollama. Your documents never leave it.</footer>
 </aside>
 
 <main class="talk">
-  <div class="log" id="log" aria-live="polite">
-    <p class="empty" id="empty">Nothing to read yet. Add a PDF and I'll answer questions about it.</p>
+  <!-- One conversation per document; only the open one is shown -->
+  <div class="log" id="log-home" aria-live="polite">
+    <p class="empty">Nothing to read yet. Add a PDF and I'll answer questions about it.</p>
   </div>
 
   <form class="ask" id="ask">
@@ -204,32 +229,105 @@
 
 <script>
   const $ = (id) => document.getElementById(id);
-  const log = $("log"), msg = $("msg"), send = $("send"), sheet = $("sheet");
-  let busy = false, ready = false;
+  const talk = document.querySelector(".talk"), form = $("ask"), msg = $("msg"), send = $("send"), list = $("docs");
+  const homeLog = $("log-home");
+  const docs = new Map();   // id -> { id, name, pages, questions, item, button, log }
+  let activeId = null, busy = false;
 
-  function add(cls, text) {
-    $("empty")?.remove();
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const activeDoc = () => docs.get(activeId);
+  const activeLog = () => activeDoc()?.log || homeLog;
+
+  function add(log, cls, text) {
+    log.querySelector(".empty")?.remove();
     const el = document.createElement("div");
     el.className = cls;
-    el.textContent = text;
+    if (text !== undefined) el.textContent = text;
     log.appendChild(el);
     log.scrollTop = log.scrollHeight;
     return el;
   }
 
   function setInput() {
-    msg.disabled = !ready || busy;
-    send.disabled = !ready || busy || !msg.value.trim();
-    msg.placeholder = ready ? "Ask about the document" : "Add a PDF first";
+    const doc = activeDoc();
+    msg.disabled = !doc || busy;
+    send.disabled = !doc || busy || !msg.value.trim();
+    msg.placeholder = doc ? `Ask about ${doc.name}` : "Add a PDF first";
+  }
+
+  function describe(doc) {
+    doc.button.querySelector(".state").textContent =
+      `${plural(doc.pages, "page")}, ${doc.questions ? plural(doc.questions, "question") : "no questions yet"}`;
+  }
+
+  function activate(id) {
+    if (!docs.has(id)) return;
+    activeId = id;
+    homeLog.hidden = true;
+    for (const doc of docs.values()) {
+      const open = doc.id === id;
+      doc.log.hidden = !open;
+      doc.button.setAttribute("aria-current", open ? "true" : "false");
+    }
+    const log = activeLog();
+    log.scrollTop = log.scrollHeight;
+    setInput();
+  }
+
+  function sheetItem(name, state) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "sheet";
+    const nameEl = document.createElement("span");
+    nameEl.className = "name";
+    nameEl.textContent = name;
+    const stateEl = document.createElement("span");
+    stateEl.className = "state";
+    stateEl.textContent = state;
+    button.append(nameEl, stateEl);
+    item.appendChild(button);
+    list.prepend(item);   // newest first
+    return { item, button };
+  }
+
+  function addDocument({ id, name, pages, transcript = [] }, { open = true, item, button } = {}) {
+    if (!button) ({ item, button } = sheetItem(name, ""));
+    button.classList.remove("reading");
+    button.addEventListener("click", () => activate(id));
+
+    const log = document.createElement("div");
+    log.className = "log";
+    log.hidden = true;
+    log.setAttribute("aria-live", "polite");
+    log.setAttribute("aria-label", `Conversation about ${name}`);
+    talk.insertBefore(log, form);
+
+    const doc = { id, name, pages, questions: transcript.length, item, button, log };
+    docs.set(id, doc);
+    describe(doc);
+
+    add(log, "a note", `Read “${name}”. Ask me anything about it.`);
+    for (const turn of transcript) {
+      add(log, "q", turn.question);
+      const answer = add(log, "a");
+      const body = document.createElement("span");
+      body.className = "text";
+      body.textContent = turn.answer;
+      answer.appendChild(body);
+      showSources(answer, turn.sources);
+    }
+    if (open) activate(id);
+    return doc;
   }
 
   async function upload(file) {
     if (!file) return;
-    if (!/\.pdf$/i.test(file.name)) { add("a err", "Only PDF files can be read. Choose a .pdf file."); return; }
+    if (!/\.pdf$/i.test(file.name)) { add(activeLog(), "a err", "Only PDF files can be read. Choose a .pdf file."); return; }
     busy = true; setInput();
-    sheet.className = "sheet show reading";
-    $("docName").textContent = file.name;
-    $("docState").textContent = "Reading and indexing";
+    const { item, button } = sheetItem(file.name, "Reading and indexing");
+    button.classList.add("reading");
+    button.disabled = true;
 
     const body = new FormData();
     body.append("file", file);
@@ -237,16 +335,13 @@
       const res = await fetch("/process-document", { method: "POST", body });
       const data = await res.json();
       if (!res.ok) throw new Error(data.botResponse);
-      ready = true;
-      sheet.className = "sheet show";
-      $("docState").textContent = "Ready for questions";
-      add("a note", `Read “${file.name}”. Ask me anything about it.`);
+      button.disabled = false;
+      addDocument({ id: data.docId, name: data.filename, pages: data.pages }, { item, button });
     } catch (e) {
-      sheet.className = "sheet show";
-      $("docState").textContent = "Couldn't read this file";
-      add("a err", e.message || "Upload failed. Check that the server is running, then try again.");
+      item.remove();
+      add(activeLog(), "a err", `${file.name}: ${e.message || "Upload failed. Check that the server is running, then try again."}`);
     } finally {
-      busy = false; setInput(); if (ready) msg.focus();
+      busy = false; setInput(); if (activeId) msg.focus();
     }
   }
 
@@ -257,23 +352,26 @@
     details.className = "src";
     const summary = document.createElement("summary");
     summary.textContent = `From page${pages.length > 1 ? "s" : ""} ${pages.join(", ")}`;
-    const list = document.createElement("ul");
+    const ul = document.createElement("ul");
     for (const s of sources) {
       const li = document.createElement("li");
       const pg = document.createElement("span");
       pg.className = "pg";
       pg.textContent = `p. ${s.page}`;
       li.append(pg, `“${s.snippet}”`);
-      list.appendChild(li);
+      ul.appendChild(li);
     }
-    details.append(summary, list);
+    details.append(summary, ul);
     answerEl.appendChild(details);
   }
 
   async function ask(text) {
+    // The answer stays with the document it was asked about, even if the user switches tabs.
+    const doc = activeDoc();
+    if (!doc) return;
     busy = true; setInput();
-    add("q", text);
-    const answer = add("a thinking", "");
+    add(doc.log, "q", text);
+    const answer = add(doc.log, "a thinking");
     const body = document.createElement("span");
     body.className = "text";
     body.textContent = "Looking through the document…";
@@ -284,7 +382,7 @@
       const res = await fetch("/process-message-stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userMessage: text }),
+        body: JSON.stringify({ userMessage: text, docId: doc.id }),
       });
       if (!res.ok || !res.body) {
         const data = await res.json().catch(() => ({}));
@@ -307,7 +405,7 @@
           } else if (ev.type === "token") {
             if (!started) { started = true; body.textContent = ""; answer.className = "a streaming"; }
             body.textContent += ev.text;
-            log.scrollTop = log.scrollHeight;
+            doc.log.scrollTop = doc.log.scrollHeight;
           } else if (ev.type === "error") {
             failed = true;
             answer.className = "a err";
@@ -319,13 +417,16 @@
         answer.className = "a";
         if (!started) body.textContent = "No answer came back. Ask again.";
         showSources(answer, sources);
+        doc.questions += 1;
+        describe(doc);
       }
     } catch (e) {
       answer.className = "a err";
       body.textContent = e.message || "No answer from the server. Check that it's running, then ask again.";
     } finally {
-      busy = false; setInput(); msg.focus();
-      log.scrollTop = log.scrollHeight;
+      busy = false; setInput();
+      if (doc.id === activeId) msg.focus();
+      doc.log.scrollTop = doc.log.scrollHeight;
     }
   }
 
@@ -342,15 +443,26 @@
     setInput();
   });
   msg.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("ask").requestSubmit(); }
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
   });
-  $("ask").addEventListener("submit", (e) => {
+  form.addEventListener("submit", (e) => {
     e.preventDefault();
     const text = msg.value.trim();
-    if (!text || busy || !ready) return;
+    if (!text || busy || !activeId) return;
     msg.value = ""; msg.style.height = "auto";
     ask(text);
   });
+
+  // Restore documents and conversations already on the server (e.g. after a reload).
+  (async () => {
+    try {
+      const res = await fetch("/documents");
+      if (!res.ok) return;
+      const { documents } = await res.json();
+      documents.forEach((d, i) => addDocument(d, { open: i === documents.length - 1 }));
+    } catch { /* server unreachable: start empty */ }
+    setInput();
+  })();
 </script>
 </body>
 </html>

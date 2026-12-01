@@ -6,6 +6,7 @@ Everything runs on your machine through Docker and [Ollama](https://ollama.com).
 
 ![Ask your PDF: a document loaded on the left, and two answers on the right, the second showing the pages and quotes it came from](docs/screenshot.jpg)
 
+- **Several documents at once.** Each upload is added to a list of tabs. Click one to switch to it, with its own conversation, and reloading the page keeps them.
 - **Answers show their sources.** Each answer lists the pages it came from, with the matching passage, so you can check it.
 - **Follow-up questions work.** "When does it launch?" after "Who leads Project Falcon?" is understood as being about Falcon.
 - **Answers stream in** word by word instead of after a long wait.
@@ -84,9 +85,12 @@ Generation runs on CPU by default, which takes a few seconds per answer. With an
 | Method | Path | Body | Response |
 |---|---|---|---|
 | `GET` | `/` | | Chat page |
-| `POST` | `/process-document` | multipart form, field `file` (PDF, max 50 MB) | `{"botResponse": "...", "filename": "..."}` |
-| `POST` | `/process-message` | JSON `{"userMessage": "..."}` | `{"botResponse": "...", "sources": [{"page": 2, "snippet": "..."}]}` |
-| `POST` | `/process-message-stream` | JSON `{"userMessage": "..."}` | Newline-delimited JSON events, below |
+| `POST` | `/process-document` | multipart form, field `file` (PDF, max 50 MB) | `{"botResponse": "...", "filename": "...", "docId": "...", "pages": 3}` |
+| `GET` | `/documents` | | `{"documents": [{"id", "name", "pages", "transcript": [{"question", "answer", "sources"}]}]}`, oldest first |
+| `POST` | `/process-message` | JSON `{"userMessage": "...", "docId": "..."}` | `{"botResponse": "...", "sources": [{"page": 2, "snippet": "..."}]}` |
+| `POST` | `/process-message-stream` | JSON `{"userMessage": "...", "docId": "..."}` | Newline-delimited JSON events, below |
+
+`docId` picks which uploaded document to ask about. Without it, the most recent upload is used.
 
 The stream sends one JSON object per line: first `{"type": "sources", "sources": [...]}`, then one `{"type": "token", "text": "..."}` per piece of the answer, then `{"type": "done", "answer": "..."}`. If the model fails mid-answer it sends `{"type": "error", "text": "..."}`.
 
@@ -107,8 +111,7 @@ compose.yaml        App + Ollama + one-shot model download
 
 ## Limitations
 
-- One document at a time. Uploading a new PDF replaces the previous one, and it's shared by everyone using the server.
+- Documents and conversations are shared by everyone using the server; there are no user accounts. There's no way to remove a document yet.
 - Follow-ups are recognised by words like "it" or "that". One that refers back without them ("and the budget?") is searched on its own, though the model still sees the last two exchanges.
-- The conversation is shared too, and resets when a new PDF is uploaded.
 - Scanned PDFs (images without a text layer) can't be read.
-- The vector store lives in memory, so restarting the server clears the loaded document.
+- Everything lives in memory, so restarting the server clears all documents and conversations.

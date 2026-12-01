@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import uuid
 from flask import Flask, Response, render_template, request, jsonify, stream_with_context
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
@@ -26,20 +27,27 @@ def index():
 MODEL_DOWN = "The model didn't answer. Check that the Ollama service is running, then try again."
 
 
-def _user_message():
+def _question():
+    """The question and which document it's about (docId; omitted = latest upload)."""
     data = request.get_json(silent=True) or {}
-    return (data.get('userMessage') or '').strip()
+    return (data.get('userMessage') or '').strip(), (data.get('docId') or None)
+
+
+# All loaded documents with their conversations, oldest first
+@app.route('/documents', methods=['GET'])
+def documents_route():
+    return jsonify({"documents": worker.list_documents()}), 200
 
 
 # Answer a question in one response: {"botResponse": str, "sources": [{"page", "snippet"}]}
 @app.route('/process-message', methods=['POST'])
 def process_message_route():
-    user_message = _user_message()
+    user_message, doc_id = _question()
     if not user_message:
         return jsonify({"botResponse": "Type a question before sending.", "sources": []}), 400
 
     try:
-        result = worker.process_prompt(user_message)
+        result = worker.process_prompt(user_message, doc_id)
     except Exception:
         app.logger.exception("process_prompt failed")
         return jsonify({"botResponse": MODEL_DOWN, "sources": []}), 502
@@ -51,13 +59,13 @@ def process_message_route():
 # {"type": "sources"|"token"|"done"|"error", ...} (see worker.stream_answer)
 @app.route('/process-message-stream', methods=['POST'])
 def process_message_stream_route():
-    user_message = _user_message()
+    user_message, doc_id = _question()
     if not user_message:
         return jsonify({"botResponse": "Type a question before sending."}), 400
 
     def events():
         try:
-            for event in worker.stream_answer(user_message):
+            for event in worker.stream_answer(user_message, doc_id):
                 yield json.dumps(event) + "\n"
         except Exception:
             app.logger.exception("stream_answer failed")
@@ -82,20 +90,22 @@ def process_document_route():
     if not filename.lower().endswith('.pdf'):
         return jsonify({"botResponse": "Only PDF files can be read. Choose a .pdf file."}), 400
 
-    # Define the path where the file will be saved (secure_filename blocks "../" paths)
-    file_path = os.path.join(UPLOAD_DIR, filename)
-    file.save(file_path)  # Save the file
+    # secure_filename blocks "../" paths; the random prefix keeps same-named uploads apart
+    file_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex[:8]}-{filename}")
+    file.save(file_path)
 
     try:
-        worker.process_document(file_path)  # Process the document using the worker module
+        doc = worker.process_document(file_path, name=filename)
     except Exception:
         app.logger.exception("process_document failed")
         return jsonify({"botResponse": "This PDF couldn't be read. It may be scanned images or password-protected."}), 422
 
-    # Return a success message as JSON
+    # The new document is added alongside earlier ones; questions pick one by docId
     return jsonify({
         "botResponse": f"Read {filename}. Ask me anything about it.",
         "filename": filename,
+        "docId": doc["id"],
+        "pages": doc["pages"],
     }), 200
 
 
