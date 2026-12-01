@@ -28,10 +28,11 @@ flowchart LR
 | Part | Tech |
 |---|---|
 | Web app | Flask + gunicorn, plain HTML/JS front end |
-| RAG pipeline | LangChain `RetrievalQA` |
+| RAG pipeline | LangChain (LCEL chain on `langchain-core` 1.x) |
 | Embeddings | `nomic-embed-text` via Ollama |
 | LLM | `llama3.2` via Ollama |
-| Vector store | Chroma (in memory) |
+| Vector store | Chroma 1.x (in memory) |
+| PDF parsing | pypdf |
 | Runtime | Docker Compose |
 
 ## Run it
@@ -82,7 +83,7 @@ Generation runs on CPU by default, which takes a few seconds per answer. With an
 app.py              Flask routes
 worker.py           RAG pipeline: load, split, embed, retrieve, answer
 templates/          Chat page
-Dockerfile          App image (Python 3.11, non-root user)
+Dockerfile          App image (Python 3.14, non-root user)
 compose.yaml        App + Ollama + one-shot model download
 ```
 

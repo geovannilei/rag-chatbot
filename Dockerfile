@@ -1,7 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# 3.11: chromadb 0.4.24 (chroma-hnswlib 0.7.3) and langchain 0.3.7 (numpy<2) have no 3.12+ wheels.
-ARG PYTHON_VERSION=3.11
+ARG PYTHON_VERSION=3.14
 FROM python:${PYTHON_VERSION}-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -39,4 +38,4 @@ EXPOSE 8000
 
 # Production WSGI server; exec form so SIGTERM reaches the process.
 # One process (threads share worker.py's in-memory chain); long timeout for CPU LLM calls.
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--timeout", "300", "app:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--timeout", "300", "--no-control-socket", "app:app"]
